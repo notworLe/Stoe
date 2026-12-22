@@ -656,7 +656,46 @@ def test_database_url_normalization_and_supabase_storage_upload(
         normalize_database_url("postgresql://u:p@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres")
         == "postgresql+psycopg://u:p@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres"
     )
+    assert (
+        normalize_database_url('"postgresql+psycopg2://u:p@host:5432/db"')
+        == "postgresql+psycopg://u:p@host:5432/db"
+    )
     assert normalize_database_url("sqlite:///./local.db") == "sqlite:///./local.db"
+
+    # Health check verifies active database connectivity
+    health_resp = client.get("/health")
+    assert health_resp.status_code == 200
+    assert health_resp.json() == {"status": "healthy", "database": "connected"}
+
+    # Supabase pooler connect_args disable prepared statements & enforce SSL when missing
+    supa_args = database.build_engine_connect_args(
+        "postgresql://postgres.demo:secret@aws-1-ap-southeast-2.pooler.supabase.com:6543/postgres"
+    )
+    assert supa_args["prepare_threshold"] is None
+    assert supa_args["sslmode"] == "require"
+    assert supa_args["connect_timeout"] == 10
+
+    supa_args_with_ssl = database.build_engine_connect_args(
+        "postgresql://postgres.demo:secret@aws-1-ap-southeast-2.pooler.supabase.com:5432/postgres?sslmode=require"
+    )
+    assert supa_args_with_ssl["prepare_threshold"] is None
+    assert "sslmode" not in supa_args_with_ssl
+
+    local_pg_args = database.build_engine_connect_args(
+        "postgresql+psycopg://notworle:123@localhost:5432/stoe"
+    )
+    assert "prepare_threshold" not in local_pg_args
+    assert "sslmode" not in local_pg_args
+
+    # Diagnostic message detects Supabase ENOTFOUND tenant/user errors without leaking password
+    hint = database.diagnose_db_operational_error(
+        Exception("FATAL:  (ENOTFOUND) tenant/user postgres.demo not found"),
+        "postgresql://postgres.demo:SUPER_SECRET@aws-1-ap-southeast-2.pooler.supabase.com:5432/postgres",
+    )
+    assert hint is not None
+    assert "PAUSED" in hint
+    assert "postgres.demo" in hint
+    assert "SUPER_SECRET" not in hint
 
     captured: dict[str, object] = {}
 
