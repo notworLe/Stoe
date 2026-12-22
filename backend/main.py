@@ -2,28 +2,64 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from app import database
 from app.config import get_settings
 from app.routers import admin, auth, public
 from app.seed import seed_database
 
+logger = logging.getLogger("maison_de_lua.startup")
+
+DB_STARTUP_MAX_ATTEMPTS = 3
+DB_STARTUP_RETRY_DELAY_SECONDS = 2.0
+
+
+def _initialize_database(database_url: str) -> None:
+    """Create tables and run idempotent seed with transient retry and clear diagnostics."""
+    for attempt in range(1, DB_STARTUP_MAX_ATTEMPTS + 1):
+        try:
+            database.Base.metadata.create_all(bind=database.engine)
+            db = database.SessionLocal()
+            try:
+                seed_database(db)
+            finally:
+                db.close()
+            return
+        except OperationalError as exc:
+            hint = database.diagnose_db_operational_error(exc, database_url)
+            if hint:
+                logger.error("Database connection error: %s", hint)
+                raise
+            if attempt == DB_STARTUP_MAX_ATTEMPTS:
+                logger.error(
+                    "Database initialization failed after %d attempts: %s",
+                    attempt,
+                    exc,
+                )
+                raise
+            logger.warning(
+                "Transient database connection error on attempt %d/%d; retrying in %.1fs...",
+                attempt,
+                DB_STARTUP_MAX_ATTEMPTS,
+                DB_STARTUP_RETRY_DELAY_SECONDS,
+            )
+            time.sleep(DB_STARTUP_RETRY_DELAY_SECONDS)
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings = get_settings()
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
-    database.Base.metadata.create_all(bind=database.engine)
-    db = database.SessionLocal()
-    try:
-        seed_database(db)
-    finally:
-        db.close()
+    _initialize_database(settings.database_url)
     yield
 
 
@@ -65,8 +101,17 @@ def create_app() -> FastAPI:
         }
 
     @application.get("/health", tags=["Health"])
-    async def health() -> dict[str, str]:
-        return {"status": "healthy"}
+    def health() -> dict[str, str]:
+        try:
+            with database.engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except SQLAlchemyError as exc:
+            logger.warning("Health check database ping failed: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database connection failed.",
+            ) from exc
+        return {"status": "healthy", "database": "connected"}
 
     return application
 

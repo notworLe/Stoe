@@ -17,9 +17,11 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 
 def normalize_database_url(url: str) -> str:
     """Ensure PostgreSQL URLs from Supabase/Neon/Render use SQLAlchemy psycopg v3 driver."""
-    cleaned = url.strip()
+    cleaned = url.strip().strip('"').strip("'").strip()
     if cleaned.startswith("postgres://"):
         return "postgresql+psycopg://" + cleaned[len("postgres://") :]
+    if cleaned.startswith("postgresql+psycopg2://"):
+        return "postgresql+psycopg://" + cleaned[len("postgresql+psycopg2://") :]
     if cleaned.startswith("postgresql://"):
         return "postgresql+psycopg://" + cleaned[len("postgresql://") :]
     return cleaned
