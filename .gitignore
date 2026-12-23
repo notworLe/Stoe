@@ -223,9 +223,5 @@ __marimo__/
 .streamlit/secrets.toml
 
 
-# Internal security audit & hardening logs (keep docs/security/README.md & FAST_USE.md tracked)
-docs/security/*-security-*.md
-docs/security/audit-*.md
-
 # Linux
 *.Identifier
