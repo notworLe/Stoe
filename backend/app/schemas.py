@@ -5,7 +5,17 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+
+def _validate_safe_url(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        return cleaned
+    lower = cleaned.lower()
+    if lower.startswith(("/", "http://", "https://")):
+        return cleaned
+    raise ValueError("URL must be a relative path ('/...') or use http:// or https://.")
 
 DeliveryMethodType = Literal["pick_in_person", "transport_post"]
 RentalDaysType = Literal[1, 2, 4, 8]
@@ -32,16 +42,16 @@ class SiteSettingsBase(BaseModel):
 
     hero_title: str = Field(..., max_length=180)
     hero_subtitle: str = Field(..., max_length=220)
-    hero_quote: str
+    hero_quote: str = Field(..., max_length=2000)
     hero_image_url: str = Field(..., max_length=500)
 
     about_title: str = Field(..., max_length=140)
-    about_paragraphs: list[str]
+    about_paragraphs: list[str] = Field(..., max_length=20)
     about_image_url: str = Field(..., max_length=500)
 
-    spotlight_quote: str
+    spotlight_quote: str = Field(..., max_length=2000)
     spotlight_image_url: str = Field(..., max_length=500)
-    metadata_items: list[MetadataBarItem]
+    metadata_items: list[MetadataBarItem] = Field(..., max_length=10)
 
     studio_address: str = Field(..., max_length=255)
     contact_email: str = Field(..., max_length=180)
@@ -58,6 +68,18 @@ class SiteSettingsBase(BaseModel):
     turnaround_gap_days: int = Field(default=1, ge=0, le=7)
     business_open_time: str = Field(default="08:00 AM", max_length=20)
     business_close_time: str = Field(default="09:00 PM", max_length=20)
+
+    @field_validator(
+        "logo_url",
+        "hero_image_url",
+        "about_image_url",
+        "spotlight_image_url",
+        "instagram_url",
+        "facebook_url",
+    )
+    @classmethod
+    def check_safe_urls(cls, v: str) -> str:
+        return _validate_safe_url(v)
 
 
 class SiteSettingsUpdate(SiteSettingsBase):
@@ -92,15 +114,20 @@ class GarmentBase(BaseModel):
     code: str = Field(..., min_length=2, max_length=32)
     slug: str = Field(..., min_length=2, max_length=160)
     name: str = Field(..., min_length=2, max_length=200)
-    description: str = ""
-    rental_price_aud: float = Field(..., gt=0)
+    description: str = Field(default="", max_length=4000)
+    rental_price_aud: float = Field(..., gt=0, le=100000)
     occasion: str = Field(default="Wedding", max_length=60)
     color: str = Field(default="Ivory", max_length=60)
-    images: list[str] = Field(default_factory=list)
-    sizes: list[SizeSpec] = Field(default_factory=list)
-    model_height: str | None = None
-    model_wearing_size: str | None = None
+    images: list[str] = Field(default_factory=list, max_length=20)
+    sizes: list[SizeSpec] = Field(default_factory=list, max_length=20)
+    model_height: str | None = Field(default=None, max_length=40)
+    model_wearing_size: str | None = Field(default=None, max_length=40)
     is_active: bool = True
+
+    @field_validator("images")
+    @classmethod
+    def check_image_urls(cls, urls: list[str]) -> list[str]:
+        return [_validate_safe_url(u) for u in urls]
 
 
 class GarmentCreate(GarmentBase):
@@ -183,11 +210,11 @@ class GuestCheckoutRequest(BaseModel):
     customer_name: str = Field(..., min_length=2, max_length=160)
     customer_email: EmailStr
     customer_phone: str = Field(..., min_length=6, max_length=40)
-    shipping_address: str | None = None
-    notes: str | None = None
-    payment_method: PaymentMethodType = "card"
-    card_last4: str | None = Field(default=None, max_length=4)
-    items: list[CheckoutItemRequest] = Field(..., min_length=1)
+    shipping_address: str | None = Field(default=None, max_length=500)
+    notes: str | None = Field(default=None, max_length=1000)
+    payment_method: PaymentMethodType = "bank_transfer"
+    card_last4: str | None = Field(default=None, pattern=r"^\d{4}$")
+    items: list[CheckoutItemRequest] = Field(..., min_length=1, max_length=20)
 
 
 class BookingResponse(BaseModel):
@@ -250,6 +277,7 @@ class TransactionResponse(BaseModel):
 class GuestCheckoutResponse(BaseModel):
     transaction: TransactionResponse
     bookings: list[BookingResponse]
+    invoice_access_token: str | None = None
     message: str
 
 
@@ -258,22 +286,32 @@ class GuestCheckoutResponse(BaseModel):
 
 class LoginRequest(BaseModel):
     email: EmailStr
-    password: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1, max_length=256)
 
 
-class AdminUserResponse(BaseModel):
+class AuthUserResponse(BaseModel):
     id: int
     email: str
     full_name: str
     role: str
+    csrf_token: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
 
+# Backward-compatible alias for existing imports
+AdminUserResponse = AuthUserResponse
+
+
 class LoginResponse(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
-    admin: AdminUserResponse
+    token_type: str = "cookie"
+    csrf_token: str
+    user: AuthUserResponse
+    admin: AuthUserResponse | None = None
+
+
+class LogoutResponse(BaseModel):
+    message: str
 
 
 class BookingAdminUpdate(BaseModel):

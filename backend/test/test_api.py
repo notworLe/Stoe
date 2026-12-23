@@ -9,12 +9,22 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import database
-from app.config import normalize_database_url
+from app.config import Settings, normalize_database_url, validate_production_settings
+from app.models import AdminUser
+from app.rate_limit import rate_limiter
+from app.security import (
+    ACCESS_COOKIE_NAME,
+    CSRF_HEADER_NAME,
+    REFRESH_COOKIE_NAME,
+    hash_password,
+)
 from main import create_app
 
 
 @pytest.fixture()
-def client(tmp_path: Path):
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("APP_ENV", "test")
+    rate_limiter.reset()
     db_file = tmp_path / "test_stoe.db"
     database.configure_database(f"sqlite:///{db_file.as_posix()}")
     app = create_app()
@@ -22,6 +32,7 @@ def client(tmp_path: Path):
         with TestClient(app) as test_client:
             yield test_client
     finally:
+        rate_limiter.reset()
         database.engine.dispose()
 
 
@@ -31,8 +42,11 @@ def _admin_headers(client: TestClient) -> dict[str, str]:
         json={"email": "admin@maisondelua.com.au", "password": "admin123"},
     )
     assert resp.status_code == 200
-    token = resp.json()["access_token"]
-    return {"Authorization": f"Bearer {token}"}
+    body = resp.json()
+    assert body["token_type"] == "cookie"
+    assert "access_token" not in body
+    csrf_token = body["csrf_token"]
+    return {CSRF_HEADER_NAME: csrf_token}
 
 
 def test_default_site_settings_maisondelua(client: TestClient) -> None:
@@ -407,6 +421,7 @@ def test_guest_checkout_creates_booking_transaction_and_invoice(client: TestClie
     assert bad_studio_pay.status_code == 400
 
     # Valid Transport Post card guest checkout (2027-03-11 is a Thursday)
+    # Without a verified payment gateway webhook, checkout never trusts client-claimed "paid"
     ok_resp = client.post(
         "/api/v1/checkout",
         json={
@@ -430,8 +445,11 @@ def test_guest_checkout_creates_booking_transaction_and_invoice(client: TestClie
     assert ok_resp.status_code == 201
     receipt = ok_resp.json()
     invoice_no = receipt["transaction"]["invoice_number"]
+    invoice_token = receipt["invoice_access_token"]
+    assert invoice_token and len(invoice_token) >= 24
     assert receipt["transaction"]["currency"] == "AUD"
-    assert receipt["transaction"]["status"] == "paid"
+    assert receipt["transaction"]["status"] == "pending"
+    assert receipt["bookings"][0]["status"] == "pending"
     assert receipt["transaction"]["total_aud"] == pytest.approx(136.95)
     assert receipt["transaction"]["invoice_email_status"] == "simulated_sent"
     assert "Maison de Lua" in receipt["transaction"]["invoice_email_html"]
@@ -439,8 +457,10 @@ def test_guest_checkout_creates_booking_transaction_and_invoice(client: TestClie
     assert receipt["bookings"][0]["end_date"] == "2027-03-14"
     assert receipt["bookings"][0]["gap_until_date"] == "2027-03-15"
 
-    # Public invoice retrieval
-    inv_resp = client.get(f"/api/v1/invoices/{invoice_no}")
+    # Public invoice retrieval REQUIRES the unforgeable access token (or admin auth)
+    assert client.get(f"/api/v1/invoices/{invoice_no}").status_code == 404
+    assert client.get(f"/api/v1/invoices/{invoice_no}", params={"token": "x" * 32}).status_code == 404
+    inv_resp = client.get(f"/api/v1/invoices/{invoice_no}", params={"token": invoice_token})
     assert inv_resp.status_code == 200
     assert inv_resp.json()["transaction"]["invoice_number"] == invoice_no
 
@@ -729,3 +749,218 @@ def test_database_url_normalization_and_supabase_storage_upload(
     assert isinstance(sent_headers, dict)
     assert "Authorization" not in sent_headers
     assert sent_headers["apikey"] == "sb_secret_demo_key"
+
+
+def test_security_hardening_suite(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. HTTP Security Headers present on responses
+    root_resp = client.get("/")
+    assert root_resp.status_code == 200
+    assert root_resp.headers["x-content-type-options"] == "nosniff"
+    assert root_resp.headers["x-frame-options"] == "DENY"
+    assert root_resp.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+    assert "camera=()" in root_resp.headers["permissions-policy"]
+
+    # 2. Oversized non-upload Content-Length rejected with 413
+    oversized = client.post(
+        "/api/v1/auth/login",
+        content=b"{}",
+        headers={"Content-Type": "application/json", "Content-Length": str(2 * 1024 * 1024)},
+    )
+    assert oversized.status_code == 413
+
+    # 3. Seeded admin uses Argon2id hash; legacy PBKDF2 hash transparently upgrades on login
+    db = database.SessionLocal()
+    try:
+        admin = db.query(AdminUser).filter(AdminUser.email == "admin@maisondelua.com.au").first()
+        assert admin is not None
+        assert admin.password_hash.startswith("$argon2id$")
+
+        # Simulate pre-existing PBKDF2 hash in production DB
+        import base64
+        import hashlib
+
+        legacy_salt = "00112233445566778899aabbccddeeff"
+        dk = hashlib.pbkdf2_hmac("sha256", b"admin123", legacy_salt.encode("utf-8"), 120_000)
+        admin.password_hash = f"pbkdf2_sha256${legacy_salt}${base64.b64encode(dk).decode('ascii')}"
+        db.commit()
+    finally:
+        db.close()
+
+    login_resp = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@maisondelua.com.au", "password": "admin123"},
+    )
+    assert login_resp.status_code == 200
+    set_cookie_header = " ".join(login_resp.headers.get_list("set-cookie")).lower()
+    assert f"{ACCESS_COOKIE_NAME}=" in set_cookie_header
+    assert f"{REFRESH_COOKIE_NAME}=" in set_cookie_header
+    assert "httponly" in set_cookie_header
+    csrf_token = login_resp.json()["csrf_token"]
+
+    db = database.SessionLocal()
+    try:
+        upgraded = db.query(AdminUser).filter(AdminUser.email == "admin@maisondelua.com.au").first()
+        assert upgraded is not None
+        assert upgraded.password_hash.startswith("$argon2id$")
+    finally:
+        db.close()
+
+    # 4. Cookie-authenticated mutations require valid X-CSRF-Token & allowed Origin
+    current_settings = client.get("/api/v1/site-settings").json()
+    no_csrf = client.put("/api/v1/admin/site-settings", json=current_settings)
+    assert no_csrf.status_code == 403
+
+    bad_origin = client.put(
+        "/api/v1/admin/site-settings",
+        json=current_settings,
+        headers={CSRF_HEADER_NAME: csrf_token, "Origin": "https://evil.example"},
+    )
+    assert bad_origin.status_code == 403
+
+    # 5. Unsafe javascript: URL blocked by Pydantic validator
+    xss_settings = {**current_settings, "logo_url": "javascript:alert(1)"}
+    bad_url = client.put(
+        "/api/v1/admin/site-settings",
+        json=xss_settings,
+        headers={CSRF_HEADER_NAME: csrf_token},
+    )
+    assert bad_url.status_code == 422
+
+    # 6. Authenticated admin can inspect seeded invoice; refresh rotates token; logout revokes it
+    assert client.get("/api/v1/invoices/INV-MDL-202612-001").status_code == 200
+
+    old_refresh_cookie = client.cookies.get(REFRESH_COOKIE_NAME)
+    assert old_refresh_cookie is not None
+    refresh_resp = client.post("/api/v1/auth/refresh")
+    assert refresh_resp.status_code == 200
+    new_csrf = refresh_resp.json()["csrf_token"]
+    new_refresh_cookie = client.cookies.get(REFRESH_COOKIE_NAME)
+    assert new_refresh_cookie != old_refresh_cookie
+
+    # Replaying revoked old refresh token fails with 401
+    client.cookies.set(REFRESH_COOKIE_NAME, old_refresh_cookie, path="/api/v1/auth")
+    replay = client.post("/api/v1/auth/refresh")
+    assert replay.status_code == 401
+
+    # Restore valid rotated refresh cookie, then logout to revoke it & clear cookies
+    client.cookies.set(REFRESH_COOKIE_NAME, new_refresh_cookie, path="/api/v1/auth")
+    logout_resp = client.post("/api/v1/auth/logout", headers={CSRF_HEADER_NAME: new_csrf})
+    assert logout_resp.status_code == 200
+    assert client.get("/api/v1/admin/overview").status_code == 401
+    client.cookies.set(REFRESH_COOKIE_NAME, new_refresh_cookie, path="/api/v1/auth")
+    assert client.post("/api/v1/auth/refresh").status_code == 401
+    client.cookies.clear()
+
+    # 7. Rate limit blocks brute-force login attempts with 429 + Retry-After
+    rate_limiter.reset()
+    monkeypatch.setenv("RATE_LIMIT_LOGIN_PER_MIN", "3")
+    for _ in range(3):
+        r = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@maisondelua.com.au", "password": "wrong"},
+        )
+        assert r.status_code == 401
+    blocked = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@maisondelua.com.au", "password": "wrong"},
+    )
+    assert blocked.status_code == 429
+    assert int(blocked.headers["retry-after"]) >= 1
+
+    # 8. Production fail-fast rejects weak JWT_SECRET, weak ADMIN_PASSWORD, and CORS '*'
+    weak_prod = Settings(
+        app_env="production",
+        jwt_secret_value="short-weak-secret",
+        admin_password_secret="admin123",
+        cors_origins_raw="*",
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        validate_production_settings(weak_prod)
+    err_text = str(exc_info.value)
+    assert "JWT_SECRET" in err_text
+    assert "ADMIN_PASSWORD" in err_text
+    assert "CORS_ORIGINS" in err_text
+
+    strong_prod = Settings(
+        app_env="production",
+        jwt_secret_value="a" * 48,
+        admin_password_secret="StrongStudioPass!2026",
+        cors_origins_raw="https://luamelbourne.vercel.app",
+    )
+    validate_production_settings(strong_prod)
+    assert strong_prod.cookie_secure is True
+    assert strong_prod.cookie_samesite == "none"
+
+
+def test_unified_login_and_rbac_phase1(client: TestClient) -> None:
+    # Seed a non-admin customer account directly in the test DB
+    db = database.SessionLocal()
+    try:
+        customer = AdminUser(
+            email="client@example.com.au",
+            full_name="Linh Tran",
+            password_hash=hash_password("ClientPass!2026"),
+            role="customer",
+        )
+        db.add(customer)
+        db.commit()
+    finally:
+        db.close()
+
+    # 1. Anonymous user gets 401 on /auth/me and /admin/overview
+    assert client.get("/api/v1/auth/me").status_code == 401
+    assert client.get("/api/v1/admin/overview").status_code == 401
+
+    # 2. Customer signs in via unified /api/v1/auth/login
+    cust_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "client@example.com.au", "password": "ClientPass!2026"},
+    )
+    assert cust_login.status_code == 200
+    cust_body = cust_login.json()
+    assert cust_body["user"]["email"] == "client@example.com.au"
+    assert cust_body["user"]["role"] == "customer"
+    assert cust_body["admin"] is None
+    cust_csrf = cust_body["csrf_token"]
+
+    # Customer can call /auth/me
+    cust_me = client.get("/api/v1/auth/me")
+    assert cust_me.status_code == 200
+    assert cust_me.json()["role"] == "customer"
+
+    # Customer is strictly forbidden (403) from admin GET and mutating endpoints
+    assert client.get("/api/v1/admin/overview").status_code == 403
+    current_settings = client.get("/api/v1/site-settings").json()
+    cust_mutate = client.put(
+        "/api/v1/admin/site-settings",
+        json=current_settings,
+        headers={CSRF_HEADER_NAME: cust_csrf},
+    )
+    assert cust_mutate.status_code == 403
+
+    # Customer must NOT gain admin privileges on public invoice lookup without access token
+    assert client.get("/api/v1/invoices/INV-MDL-202612-001").status_code == 404
+
+    # Customer logout revokes session cleanly
+    cust_logout = client.post(
+        "/api/v1/auth/logout",
+        headers={CSRF_HEADER_NAME: cust_csrf},
+    )
+    assert cust_logout.status_code == 200
+    assert client.get("/api/v1/auth/me").status_code == 401
+    client.cookies.clear()
+
+    # 3. Admin signs in via the same /api/v1/auth/login and receives role='admin'
+    adm_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@maisondelua.com.au", "password": "admin123"},
+    )
+    assert adm_login.status_code == 200
+    adm_body = adm_login.json()
+    assert adm_body["user"]["role"] == "admin"
+    assert adm_body["admin"]["role"] == "admin"
+    assert client.get("/api/v1/admin/overview").status_code == 200
+    assert client.get("/api/v1/invoices/INV-MDL-202612-001").status_code == 200

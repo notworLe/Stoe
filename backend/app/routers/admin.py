@@ -113,13 +113,22 @@ async def upload_media_file(
             detail="Unsupported file format. Please upload PNG, JPG, or WEBP.",
         )
 
-    content = await file.read()
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="File exceeds 8 MB size limit.",
-        )
-    if not _has_valid_image_signature(ext, content):
+    chunks: list[bytes] = []
+    total_size = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="File exceeds 8 MB size limit.",
+            )
+        chunks.append(chunk)
+    content = b"".join(chunks)
+
+    if not content or not _has_valid_image_signature(ext, content):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="File content does not match a valid PNG, JPG, or WEBP image.",
