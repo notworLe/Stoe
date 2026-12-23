@@ -1,7 +1,19 @@
 "use client";
 
+/**
+ * AdminPage — Bảng điều khiển Studio Console (/admin).
+ *
+ * Bảo mật & Phân quyền (Chặng 1 — Unified /login + RBAC):
+ * - ĐÃ GỠ BỎ hoàn toàn màn hình đăng nhập tại /admin; nhân viên/quản trị đăng nhập chung ở /login.
+ * - Khi người chưa đăng nhập hoặc tài khoản không có role "admin" truy cập trực tiếp /admin,
+ *   trang kích hoạt `notFound()` trả về giao diện 404 Not Found giống hệt mọi đường dẫn không tồn tại.
+ * - Trong lúc đang kiểm tra phiên đăng nhập, chỉ hiển thị nền trống `bg-brand-background`
+ *   (không in chữ "Admin" / "Verifying studio session").
+ */
+
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { notFound, useRouter } from "next/navigation";
 import {
   LayoutDashboard,
   Settings,
@@ -11,11 +23,9 @@ import {
   LogOut,
   ExternalLink,
   RefreshCw,
-  AlertTriangle,
 } from "lucide-react";
 import {
   type AdminOverview,
-  type AdminUser,
   type BookingRecord,
   type Product,
   type SiteSettings,
@@ -25,11 +35,10 @@ import {
   adminListBookings,
   adminListGarments,
   adminListTransactions,
-  adminLogin,
-  fetchAdminMe,
   fetchAdminOverview,
   fetchSiteSettings,
 } from "@/lib/api";
+import { useAuth } from "@/context/AuthContext";
 import { useSiteSettings } from "@/context/SiteSettingsContext";
 import { DELIVERY_METHOD_LABELS, formatAud } from "@/lib/constants";
 import { cn } from "@/lib/utils";
@@ -40,20 +49,12 @@ import AdminTransactionsTab from "@/components/admin/AdminTransactionsTab";
 
 type AdminTab = "overview" | "settings" | "garments" | "bookings" | "transactions";
 
-const TOKEN_STORAGE_KEY = "maisondelua_admin_token";
-
 export default function AdminPage() {
+  const router = useRouter();
+  const { user: adminUser, isLoading: isAuthLoading, isAdmin, logout } = useAuth();
   const { settings: liveStorefrontSettings, setSettingsLocally } = useSiteSettings();
 
-  const [token, setToken] = useState<string | null>(null);
-  const [adminUser, setAdminUser] = useState<AdminUser | null>(null);
-  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
-
-  // Login form state
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [isSigningOut, setIsSigningOut] = useState(false);
 
   // Dashboard state
   const [activeTab, setActiveTab] = useState<AdminTab>("overview");
@@ -65,16 +66,16 @@ export default function AdminPage() {
   const [isLoadingData, setIsLoadingData] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
 
-  const loadAllAdminData = useCallback(async (authToken: string) => {
+  const loadAllAdminData = useCallback(async () => {
     setIsLoadingData(true);
     setDataError(null);
     try {
       const [ov, st, gm, bk, tx] = await Promise.all([
-        fetchAdminOverview(authToken),
+        fetchAdminOverview(),
         fetchSiteSettings(),
-        adminListGarments(authToken),
-        adminListBookings(authToken),
-        adminListTransactions(authToken),
+        adminListGarments(),
+        adminListBookings(),
+        adminListTransactions(),
       ]);
       setOverview(ov);
       setSiteSettings(st);
@@ -90,150 +91,36 @@ export default function AdminPage() {
   }, [setSettingsLocally]);
 
   useEffect(() => {
+    if (isAuthLoading || isSigningOut || !adminUser || !isAdmin) {
+      return;
+    }
     let active = true;
     const bootstrap = async () => {
-      const saved =
-        typeof window !== "undefined" ? localStorage.getItem(TOKEN_STORAGE_KEY) : null;
-      if (!saved) {
-        if (active) setIsCheckingAuth(false);
-        return;
-      }
-      try {
-        const me = await fetchAdminMe(saved);
-        if (!active) return;
-        setToken(saved);
-        setAdminUser(me);
-        await loadAllAdminData(saved);
-      } catch {
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
-      } finally {
-        if (active) setIsCheckingAuth(false);
+      await Promise.resolve();
+      if (active) {
+        await loadAllAdminData();
       }
     };
     void bootstrap();
     return () => {
       active = false;
     };
-  }, [loadAllAdminData]);
+  }, [isAuthLoading, isSigningOut, adminUser, isAdmin, loadAllAdminData]);
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError(null);
-    setIsLoggingIn(true);
-    try {
-      const res = await adminLogin(email.trim(), password);
-      localStorage.setItem(TOKEN_STORAGE_KEY, res.accessToken);
-      setToken(res.accessToken);
-      setAdminUser(res.admin);
-      await loadAllAdminData(res.accessToken);
-    } catch (err) {
-      setAuthError(
-        err instanceof Error
-          ? err.message
-          : "Cannot reach backend API. Ensure FastAPI is running on port 8000."
-      );
-    } finally {
-      setIsLoggingIn(false);
-    }
+  const handleSignOut = async () => {
+    setIsSigningOut(true);
+    await logout();
+    router.replace("/");
   };
 
-  const handleSignOut = () => {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-    setToken(null);
-    setAdminUser(null);
-  };
-
-  if (isCheckingAuth) {
-    return (
-      <main className="min-h-screen bg-brand-background flex items-center justify-center">
-        <p className="font-serif text-sm uppercase tracking-widest text-brand-muted animate-pulse">
-          Verifying studio session...
-        </p>
-      </main>
-    );
+  // Không in văn bản "Admin" / "Studio" khi đang kiểm tra phiên hoặc đang đăng xuất
+  if (isAuthLoading || isSigningOut) {
+    return <main className="min-h-screen bg-brand-background" aria-busy="true" />;
   }
 
-  // ── ADMIN SIGN-IN VIEW ─────────────────────────────────────────────────────
-  if (!token || !adminUser) {
-    return (
-      <main className="min-h-screen bg-brand-background text-brand-foreground flex items-center justify-center px-6 py-12">
-        <div className="w-full max-w-md bg-brand-card border border-brand-border p-8 md:p-10 space-y-6">
-          <div className="flex flex-col items-center text-center gap-3">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={liveStorefrontSettings.logoUrl}
-              alt={liveStorefrontSettings.siteName}
-              className="h-14 w-14 object-contain mix-blend-multiply"
-            />
-            <div>
-              <p className="text-[10px] font-sans uppercase tracking-[0.25em] text-brand-muted">
-                STUDIO MANAGEMENT CONSOLE
-              </p>
-              <h1 className="font-serif text-2xl uppercase tracking-[0.2em] text-brand-foreground mt-1">
-                {liveStorefrontSettings.siteName}
-              </h1>
-            </div>
-          </div>
-
-          {authError && (
-            <div className="p-3.5 bg-brand-accent/10 border border-brand-accent text-xs font-sans flex items-start gap-2">
-              <AlertTriangle size={15} className="text-brand-accent shrink-0 mt-0.5" />
-              <span>{authError}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleLogin} className="space-y-4">
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-sans uppercase tracking-widest text-brand-muted">
-                Admin Email
-              </label>
-              <input
-                type="email"
-                required
-                autoComplete="username"
-                placeholder="admin@maisondelua.com.au"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full bg-brand-background px-4 py-3 text-sm font-sans border border-brand-input-border focus:outline-none focus:border-brand-foreground"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-sans uppercase tracking-widest text-brand-muted">
-                Password
-              </label>
-              <input
-                type="password"
-                required
-                autoComplete="current-password"
-                placeholder="Enter studio password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full bg-brand-background px-4 py-3 text-sm font-sans border border-brand-input-border focus:outline-none focus:border-brand-foreground"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={isLoggingIn}
-              className="w-full py-3.5 text-xs font-sans uppercase tracking-[0.2em] bg-brand-foreground text-brand-background hover:bg-brand-foreground/90 disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              {isLoggingIn ? "Signing In..." : "Sign In to Admin Console"}
-            </button>
-          </form>
-
-          <div className="pt-4 border-t border-brand-border/50 text-center space-y-2 text-[11px] font-sans text-brand-muted">
-            <p>Authorised Maison de Lua studio administrators only.</p>
-            <Link
-              href="/"
-              className="inline-block uppercase tracking-widest text-brand-foreground underline underline-offset-4"
-            >
-              ← Return to Storefront
-            </Link>
-          </div>
-        </div>
-      </main>
-    );
+  // Người chưa đăng nhập hoặc không phải role "admin" -> trả trang 404 Not Found
+  if (!adminUser || !isAdmin) {
+    notFound();
   }
 
   // ── AUTHENTICATED ADMIN CONSOLE ────────────────────────────────────────────
@@ -247,9 +134,10 @@ export default function AdminPage() {
 
   return (
     <div className="min-h-screen bg-brand-background text-brand-foreground flex flex-col lg:flex-row">
-      {/* Sidebar */}
-      <aside className="lg:w-64 shrink-0 bg-brand-surface border-b lg:border-b-0 lg:border-r border-brand-border flex flex-col justify-between">
-        <div className="p-6 space-y-6">
+      {/* Sidebar: trên desktop cố định đúng chiều cao màn hình (100dvh) để phần đáy View Storefront / Sign Out luôn ghim cố định */}
+      <aside className="lg:w-64 lg:sticky lg:top-0 lg:h-[100dvh] shrink-0 bg-brand-surface border-b lg:border-b-0 lg:border-r border-brand-border flex flex-col">
+        {/* Vùng đầu + danh mục tab: tự cuộn độc lập nếu màn hình thấp */}
+        <div className="p-6 space-y-6 lg:flex-1 lg:min-h-0 lg:overflow-y-auto">
           <div className="flex items-center gap-3 pb-4 border-b border-brand-border">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
@@ -287,9 +175,10 @@ export default function AdminPage() {
           </nav>
         </div>
 
-        <div className="p-6 border-t border-brand-border hidden lg:flex flex-col gap-3 text-xs font-sans">
+        {/* Phần đáy ghim cố định ở bottom-left của viewport (không bị kéo trôi theo nội dung trang) */}
+        <div className="shrink-0 bg-brand-surface p-6 border-t border-brand-border hidden lg:flex flex-col gap-3 text-xs font-sans">
           <div className="text-brand-muted">
-            <p className="font-medium text-brand-foreground">{adminUser.fullName}</p>
+            <p className="font-medium text-brand-foreground truncate">{adminUser.fullName}</p>
             <p className="text-[11px] truncate">{adminUser.email}</p>
           </div>
           <Link
@@ -311,21 +200,28 @@ export default function AdminPage() {
       </aside>
 
       {/* Main Content Canvas */}
-      <main className="flex-1 p-6 md:p-10 max-w-6xl w-full mx-auto space-y-6">
+      <main className="flex-1 min-w-0 p-6 md:p-10 max-w-6xl w-full mx-auto space-y-6">
         <div className="flex items-center justify-between gap-4">
           <p className="text-[11px] font-sans uppercase tracking-[0.22em] text-brand-muted">
             @{siteSettings.siteHandle} · STUDIO CONSOLE
           </p>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={() => loadAllAdminData(token)}
+              onClick={() => loadAllAdminData()}
               disabled={isLoadingData}
               className="px-3 py-1.5 text-[11px] font-sans uppercase tracking-widest border border-brand-border hover:border-brand-foreground inline-flex items-center gap-1.5 cursor-pointer"
             >
               <RefreshCw size={12} className={isLoadingData ? "animate-spin" : ""} />
               <span>Refresh</span>
             </button>
+            <Link
+              href="/"
+              className="lg:hidden px-3 py-1.5 text-[11px] font-sans uppercase tracking-widest border border-brand-border text-brand-foreground inline-flex items-center gap-1.5"
+            >
+              <ExternalLink size={12} />
+              <span>Storefront</span>
+            </Link>
             <button
               type="button"
               onClick={handleSignOut}
@@ -454,7 +350,6 @@ export default function AdminPage() {
 
         {activeTab === "settings" && (
           <AdminSettingsTab
-            token={token}
             initialSettings={siteSettings}
             onSaved={(updated) => {
               setSiteSettings(updated);
@@ -465,25 +360,22 @@ export default function AdminPage() {
 
         {activeTab === "garments" && (
           <AdminGarmentsTab
-            token={token}
             garments={garments}
-            onRefresh={() => loadAllAdminData(token)}
+            onRefresh={() => loadAllAdminData()}
           />
         )}
 
         {activeTab === "bookings" && (
           <AdminBookingsTab
-            token={token}
             bookings={bookings}
-            onRefresh={() => loadAllAdminData(token)}
+            onRefresh={() => loadAllAdminData()}
           />
         )}
 
         {activeTab === "transactions" && (
           <AdminTransactionsTab
-            token={token}
             transactions={transactions}
-            onRefresh={() => loadAllAdminData(token)}
+            onRefresh={() => loadAllAdminData()}
           />
         )}
       </main>

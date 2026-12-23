@@ -1,6 +1,7 @@
 import {
   type AdminOverview,
   type AdminUser,
+  type AuthUser,
   type BookedRange,
   type BookingRecord,
   type BookingStatus,
@@ -186,6 +187,29 @@ export function mapTransactionFromApi(raw: any): TransactionRecord {
   };
 }
 
+let inMemoryCsrfToken: string | null = null;
+
+function setInMemoryCsrfToken(token: string | null | undefined): void {
+  inMemoryCsrfToken = token && token.trim() ? token.trim() : null;
+}
+
+const MUTATING_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+async function parseErrorDetail(response: Response): Promise<string> {
+  let detail = `Request failed (${response.status})`;
+  try {
+    const errBody = await response.json();
+    if (typeof errBody?.detail === "string") {
+      detail = errBody.detail;
+    } else if (Array.isArray(errBody?.detail) && errBody.detail[0]?.msg) {
+      detail = errBody.detail[0].msg;
+    }
+  } catch {
+    // ignore parse failure
+  }
+  return detail;
+}
+
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const base = getServerApiBase();
   const response = await fetch(`${base}${path}`, {
@@ -198,24 +222,62 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    let detail = `Request failed (${response.status})`;
-    try {
-      const errBody = await response.json();
-      if (typeof errBody?.detail === "string") {
-        detail = errBody.detail;
-      } else if (Array.isArray(errBody?.detail) && errBody.detail[0]?.msg) {
-        detail = errBody.detail[0].msg;
-      }
-    } catch {
-      // ignore parse failure
-    }
-    throw new Error(detail);
+    throw new Error(await parseErrorDetail(response));
   }
   return response.json() as Promise<T>;
 }
 
-function authHeader(token: string): Record<string, string> {
-  return { Authorization: `Bearer ${token}` };
+async function tryRefreshAdminSession(): Promise<boolean> {
+  const base = getServerApiBase();
+  try {
+    const response = await fetch(`${base}/api/v1/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+    });
+    if (!response.ok) {
+      setInMemoryCsrfToken(null);
+      return false;
+    }
+    const raw = await response.json();
+    setInMemoryCsrfToken(raw?.csrf_token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function adminApiRequest<T>(
+  path: string,
+  init?: RequestInit,
+  allowRetryOn401 = true
+): Promise<T> {
+  const base = getServerApiBase();
+  const method = (init?.method || "GET").toUpperCase();
+  const isMutating = MUTATING_HTTP_METHODS.has(method);
+
+  const response = await fetch(`${base}${path}`, {
+    ...init,
+    credentials: "include",
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(isMutating && inMemoryCsrfToken ? { "X-CSRF-Token": inMemoryCsrfToken } : {}),
+      ...(init?.headers || {}),
+    },
+    cache: "no-store",
+  });
+
+  if (response.status === 401 && allowRetryOn401) {
+    const refreshed = await tryRefreshAdminSession();
+    if (refreshed) {
+      return adminApiRequest<T>(path, init, false);
+    }
+  }
+
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response));
+  }
+  return response.json() as Promise<T>;
 }
 
 // ── Public Storefront API ─────────────────────────────────────────────────────
@@ -307,47 +369,72 @@ export async function submitGuestCheckout(
   return {
     transaction: mapTransactionFromApi(raw.transaction),
     bookings: (raw.bookings || []).map(mapBookingFromApi),
+    invoiceAccessToken: raw.invoice_access_token ?? null,
     message: raw.message,
   };
 }
 
-// ── Admin Auth & Management API ───────────────────────────────────────────────
+// ── Unified Auth & Admin Management API (HttpOnly Cookie + In-Memory CSRF) ───
 
+function mapAuthUserFromApi(raw: any): AuthUser {
+  return {
+    id: Number(raw.id),
+    email: String(raw.email),
+    fullName: String(raw.full_name ?? ""),
+    role: String(raw.role ?? "customer"),
+  };
+}
+
+export async function authLogin(
+  email: string,
+  password: string
+): Promise<{ user: AuthUser }> {
+  const raw = await apiRequest<any>("/api/v1/auth/login", {
+    method: "POST",
+    credentials: "include",
+    body: JSON.stringify({ email, password }),
+  });
+  setInMemoryCsrfToken(raw.csrf_token);
+  const rawUser = raw.user ?? raw.admin;
+  return {
+    user: mapAuthUserFromApi(rawUser),
+  };
+}
+
+export async function authLogout(): Promise<void> {
+  try {
+    await adminApiRequest<{ message: string }>(
+      "/api/v1/auth/logout",
+      { method: "POST" },
+      false
+    );
+  } finally {
+    setInMemoryCsrfToken(null);
+  }
+}
+
+export async function fetchCurrentUser(): Promise<AuthUser> {
+  const raw = await adminApiRequest<any>("/api/v1/auth/me");
+  if (raw.csrf_token) {
+    setInMemoryCsrfToken(raw.csrf_token);
+  }
+  return mapAuthUserFromApi(raw);
+}
+
+/** Backward-compatible aliases */
 export async function adminLogin(
   email: string,
   password: string
-): Promise<{ accessToken: string; admin: AdminUser }> {
-  const raw = await apiRequest<any>("/api/v1/auth/login", {
-    method: "POST",
-    body: JSON.stringify({ email, password }),
-  });
-  return {
-    accessToken: raw.access_token,
-    admin: {
-      id: raw.admin.id,
-      email: raw.admin.email,
-      fullName: raw.admin.full_name,
-      role: raw.admin.role,
-    },
-  };
+): Promise<{ admin: AdminUser }> {
+  const { user } = await authLogin(email, password);
+  return { admin: user };
 }
 
-export async function fetchAdminMe(token: string): Promise<AdminUser> {
-  const raw = await apiRequest<any>("/api/v1/auth/me", {
-    headers: authHeader(token),
-  });
-  return {
-    id: raw.id,
-    email: raw.email,
-    fullName: raw.full_name,
-    role: raw.role,
-  };
-}
+export const adminLogout = authLogout;
+export const fetchAdminMe = fetchCurrentUser;
 
-export async function fetchAdminOverview(token: string): Promise<AdminOverview> {
-  const raw = await apiRequest<any>("/api/v1/admin/overview", {
-    headers: authHeader(token),
-  });
+export async function fetchAdminOverview(): Promise<AdminOverview> {
+  const raw = await adminApiRequest<any>("/api/v1/admin/overview");
   return {
     paidRevenueAud: Number(raw.paid_revenue_aud),
     pendingRevenueAud: Number(raw.pending_revenue_aud),
@@ -361,32 +448,27 @@ export async function fetchAdminOverview(token: string): Promise<AdminOverview> 
 }
 
 export async function updateAdminSiteSettings(
-  token: string,
   settings: SiteSettings
 ): Promise<SiteSettings> {
-  const raw = await apiRequest<any>("/api/v1/admin/site-settings", {
+  const raw = await adminApiRequest<any>("/api/v1/admin/site-settings", {
     method: "PUT",
-    headers: authHeader(token),
     body: JSON.stringify(mapSiteSettingsToApi(settings)),
   });
   return mapSiteSettingsFromApi(raw);
 }
 
-export async function uploadAdminMedia(token: string, file: File): Promise<string> {
+export async function uploadAdminMedia(file: File): Promise<string> {
   const formData = new FormData();
   formData.append("file", file);
-  const raw = await apiRequest<{ url: string }>("/api/v1/admin/upload", {
+  const raw = await adminApiRequest<{ url: string }>("/api/v1/admin/upload", {
     method: "POST",
-    headers: authHeader(token),
     body: formData,
   });
   return raw.url;
 }
 
-export async function adminListGarments(token: string): Promise<Product[]> {
-  const raw = await apiRequest<any[]>("/api/v1/admin/garments", {
-    headers: authHeader(token),
-  });
+export async function adminListGarments(): Promise<Product[]> {
+  const raw = await adminApiRequest<any[]>("/api/v1/admin/garments");
   return raw.map(mapGarmentFromApi);
 }
 
@@ -423,27 +505,23 @@ function serializeGarmentInput(input: GarmentSaveInput) {
 }
 
 export async function adminCreateGarment(
-  token: string,
   input: GarmentSaveInput
 ): Promise<Product> {
-  const raw = await apiRequest<any>("/api/v1/admin/garments", {
+  const raw = await adminApiRequest<any>("/api/v1/admin/garments", {
     method: "POST",
-    headers: authHeader(token),
     body: JSON.stringify(serializeGarmentInput(input)),
   });
   return mapGarmentFromApi(raw);
 }
 
 export async function adminUpdateGarment(
-  token: string,
   garmentId: string,
   input: GarmentSaveInput
 ): Promise<Product> {
-  const raw = await apiRequest<any>(
+  const raw = await adminApiRequest<any>(
     `/api/v1/admin/garments/${encodeURIComponent(garmentId)}`,
     {
       method: "PUT",
-      headers: authHeader(token),
       body: JSON.stringify(serializeGarmentInput(input)),
     }
   );
@@ -451,20 +529,17 @@ export async function adminUpdateGarment(
 }
 
 export async function adminDeleteGarment(
-  token: string,
   garmentId: string
 ): Promise<{ action: string; message: string }> {
-  return apiRequest<{ action: string; message: string }>(
+  return adminApiRequest<{ action: string; message: string }>(
     `/api/v1/admin/garments/${encodeURIComponent(garmentId)}`,
     {
       method: "DELETE",
-      headers: authHeader(token),
     }
   );
 }
 
 export async function adminListBookings(
-  token: string,
   statusFilter?: string,
   query?: string
 ): Promise<BookingRecord[]> {
@@ -472,27 +547,22 @@ export async function adminListBookings(
   if (statusFilter && statusFilter !== "all") params.set("status", statusFilter);
   if (query && query.trim()) params.set("q", query.trim());
   const qs = params.toString() ? `?${params.toString()}` : "";
-  const raw = await apiRequest<any[]>(`/api/v1/admin/bookings${qs}`, {
-    headers: authHeader(token),
-  });
+  const raw = await adminApiRequest<any[]>(`/api/v1/admin/bookings${qs}`);
   return raw.map(mapBookingFromApi);
 }
 
 export async function adminUpdateBooking(
-  token: string,
   bookingId: number,
   updates: { status?: BookingStatus; notes?: string }
 ): Promise<BookingRecord> {
-  const raw = await apiRequest<any>(`/api/v1/admin/bookings/${bookingId}`, {
+  const raw = await adminApiRequest<any>(`/api/v1/admin/bookings/${bookingId}`, {
     method: "PATCH",
-    headers: authHeader(token),
     body: JSON.stringify(updates),
   });
   return mapBookingFromApi(raw);
 }
 
 export async function adminListTransactions(
-  token: string,
   statusFilter?: string,
   query?: string
 ): Promise<TransactionRecord[]> {
@@ -500,34 +570,28 @@ export async function adminListTransactions(
   if (statusFilter && statusFilter !== "all") params.set("status", statusFilter);
   if (query && query.trim()) params.set("q", query.trim());
   const qs = params.toString() ? `?${params.toString()}` : "";
-  const raw = await apiRequest<any[]>(`/api/v1/admin/transactions${qs}`, {
-    headers: authHeader(token),
-  });
+  const raw = await adminApiRequest<any[]>(`/api/v1/admin/transactions${qs}`);
   return raw.map(mapTransactionFromApi);
 }
 
 export async function adminUpdateTransaction(
-  token: string,
   transactionId: number,
   status: TransactionStatus
 ): Promise<TransactionRecord> {
-  const raw = await apiRequest<any>(`/api/v1/admin/transactions/${transactionId}`, {
+  const raw = await adminApiRequest<any>(`/api/v1/admin/transactions/${transactionId}`, {
     method: "PATCH",
-    headers: authHeader(token),
     body: JSON.stringify({ status }),
   });
   return mapTransactionFromApi(raw);
 }
 
 export async function adminResendInvoice(
-  token: string,
   transactionId: number
 ): Promise<TransactionRecord> {
-  const raw = await apiRequest<any>(
+  const raw = await adminApiRequest<any>(
     `/api/v1/admin/transactions/${transactionId}/resend-invoice`,
     {
       method: "POST",
-      headers: authHeader(token),
     }
   );
   return mapTransactionFromApi(raw);

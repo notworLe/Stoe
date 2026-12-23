@@ -6,13 +6,11 @@ import { type SiteSettings } from "@/types";
 import { updateAdminSiteSettings, uploadAdminMedia } from "@/lib/api";
 
 interface AdminSettingsTabProps {
-  token: string;
   initialSettings: SiteSettings;
   onSaved: (updated: SiteSettings) => void;
 }
 
 export default function AdminSettingsTab({
-  token,
   initialSettings,
   onSaved,
 }: AdminSettingsTabProps) {
@@ -52,7 +50,7 @@ export default function AdminSettingsTab({
     setUploadingField(field);
     setStatusMessage(null);
     try {
-      const url = await uploadAdminMedia(token, file);
+      const url = await uploadAdminMedia(file);
       handleField(field, url);
       setStatusMessage({
         type: "success",
@@ -83,7 +81,7 @@ export default function AdminSettingsTab({
         aboutParagraphs: cleanedParagraphs.length > 0 ? cleanedParagraphs : [""],
       };
 
-      const saved = await updateAdminSiteSettings(token, payload);
+      const saved = await updateAdminSiteSettings(payload);
       setForm(saved);
       setParagraphsText(saved.aboutParagraphs.join("\n\n"));
       onSaved(saved);

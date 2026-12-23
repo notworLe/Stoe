@@ -8,7 +8,6 @@ import { DELIVERY_METHOD_LABELS, formatAud } from "@/lib/constants";
 import { cn } from "@/lib/utils";
 
 interface AdminBookingsTabProps {
-  token: string;
   bookings: BookingRecord[];
   onRefresh: () => Promise<void>;
 }
@@ -22,7 +21,6 @@ const STATUS_OPTIONS: readonly BookingStatus[] = [
 ];
 
 export default function AdminBookingsTab({
-  token,
   bookings,
   onRefresh,
 }: AdminBookingsTabProps) {
@@ -34,7 +32,7 @@ export default function AdminBookingsTab({
   const handleStatusChange = async (bookingId: number, status: BookingStatus) => {
     setUpdatingId(bookingId);
     try {
-      await adminUpdateBooking(token, bookingId, { status });
+      await adminUpdateBooking(bookingId, { status });
       await onRefresh();
     } finally {
       setUpdatingId(null);

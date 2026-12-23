@@ -8,7 +8,6 @@ import { formatAud } from "@/lib/constants";
 import { cn } from "@/lib/utils";
 
 interface AdminTransactionsTabProps {
-  token: string;
   transactions: TransactionRecord[];
   onRefresh: () => Promise<void>;
 }
@@ -16,7 +15,6 @@ interface AdminTransactionsTabProps {
 const TX_STATUSES: readonly TransactionStatus[] = ["paid", "pending", "refunded", "failed"];
 
 export default function AdminTransactionsTab({
-  token,
   transactions,
   onRefresh,
 }: AdminTransactionsTabProps) {
@@ -40,7 +38,7 @@ export default function AdminTransactionsTab({
     setBusyId(txId);
     setBanner(null);
     try {
-      await adminUpdateTransaction(token, txId, status);
+      await adminUpdateTransaction(txId, status);
       setBanner(`Transaction status updated to ${status.toUpperCase()}.`);
       await onRefresh();
     } finally {
@@ -52,7 +50,7 @@ export default function AdminTransactionsTab({
     setBusyId(txId);
     setBanner(null);
     try {
-      const updated = await adminResendInvoice(token, txId);
+      const updated = await adminResendInvoice(txId);
       setBanner(
         `Invoice ${updated.invoiceNumber} re-dispatched to ${updated.customerEmail} (${updated.invoiceEmailStatus}).`
       );

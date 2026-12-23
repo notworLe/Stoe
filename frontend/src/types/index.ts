@@ -197,15 +197,22 @@ export interface TransactionRecord {
 export interface CheckoutReceipt {
   transaction: TransactionRecord;
   bookings: BookingRecord[];
+  invoiceAccessToken?: string | null;
   message: string;
 }
 
-export interface AdminUser {
+/** Authenticated user roles supported by RBAC */
+export type UserRole = "customer" | "staff" | "admin";
+
+export interface AuthUser {
   id: number;
   email: string;
   fullName: string;
   role: string;
 }
+
+/** Backward-compatible alias for studio administrator user */
+export type AdminUser = AuthUser;
 
 export interface AdminOverview {
   paidRevenueAud: number;

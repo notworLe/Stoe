@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
 import "./globals.css";
+import { AuthProvider } from "@/context/AuthContext";
 import { CartProvider } from "@/context/CartContext";
 import { SiteSettingsProvider } from "@/context/SiteSettingsContext";
 import StorefrontShell from "@/components/layout/StorefrontShell";
@@ -21,11 +22,13 @@ export default function RootLayout({
     <html lang="en" className="scroll-smooth" data-scroll-behavior="smooth">
       <body className="bg-brand-background text-brand-foreground font-sans">
         <SiteSettingsProvider>
-          <CartProvider>
-            <Suspense fallback={null}>
-              <StorefrontShell>{children}</StorefrontShell>
-            </Suspense>
-          </CartProvider>
+          <AuthProvider>
+            <CartProvider>
+              <Suspense fallback={null}>
+                <StorefrontShell>{children}</StorefrontShell>
+              </Suspense>
+            </CartProvider>
+          </AuthProvider>
         </SiteSettingsProvider>
         <Analytics />
       </body>

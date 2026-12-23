@@ -14,7 +14,6 @@ import {
 import { formatAudShort } from "@/lib/constants";
 
 interface AdminGarmentsTabProps {
-  token: string;
   garments: Product[];
   onRefresh: () => Promise<void>;
 }
@@ -34,7 +33,6 @@ function slugify(text: string): string {
 }
 
 export default function AdminGarmentsTab({
-  token,
   garments,
   onRefresh,
 }: AdminGarmentsTabProps) {
@@ -113,10 +111,10 @@ export default function AdminGarmentsTab({
         images: form.images.map((img) => img.trim()).filter(Boolean),
       };
       if (editingGarment) {
-        await adminUpdateGarment(token, editingGarment.id, payload);
+        await adminUpdateGarment(editingGarment.id, payload);
         setNotice(`Updated garment ${payload.code} (${payload.name}).`);
       } else {
-        await adminCreateGarment(token, payload);
+        await adminCreateGarment(payload);
         setNotice(`Created new garment ${payload.code} (${payload.name}).`);
       }
       setIsModalOpen(false);
@@ -135,7 +133,7 @@ export default function AdminGarmentsTab({
     setError(null);
     setNotice(null);
     try {
-      const res = await adminDeleteGarment(token, garment.id);
+      const res = await adminDeleteGarment(garment.id);
       setNotice(res.message);
       await onRefresh();
     } catch (err) {
@@ -147,7 +145,7 @@ export default function AdminGarmentsTab({
     if (!file) return;
     setIsUploading(true);
     try {
-      const url = await uploadAdminMedia(token, file);
+      const url = await uploadAdminMedia(file);
       setForm((prev) => ({ ...prev, images: [...prev.images, url] }));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Photo upload failed.");
