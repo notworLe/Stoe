@@ -8,23 +8,14 @@ $script:BackendDir = Join-Path $script:RepoRoot "backend"
 $script:FrontendDir = Join-Path $script:RepoRoot "frontend"
 $script:LogsDir = Join-Path $script:RepoRoot "logs"
 
-function Import-RepoEnv {
-    param(
-        [string]$EnvPath = (Join-Path $script:RepoRoot ".env")
-    )
+function Import-EnvFile {
+    param([string]$FilePath)
 
-    if (-not (Test-Path $EnvPath)) {
-        $examplePath = Join-Path $script:RepoRoot ".env.example"
-        if (Test-Path $examplePath) {
-            Copy-Item $examplePath $EnvPath
-            Write-Host "[ENV] Created .env from .env.example. Review your PostgreSQL credentials in .env." -ForegroundColor Yellow
-        } else {
-            Write-Host "[ENV] No .env file found. Using default environment values." -ForegroundColor Yellow
-            return
-        }
+    if (-not (Test-Path $FilePath)) {
+        return
     }
 
-    foreach ($rawLine in Get-Content $EnvPath) {
+    foreach ($rawLine in Get-Content $FilePath) {
         $line = $rawLine.Trim()
         if (-not $line -or $line.StartsWith("#")) {
             continue
@@ -41,6 +32,29 @@ function Import-RepoEnv {
         }
 
         [System.Environment]::SetEnvironmentVariable($key, $val, "Process")
+    }
+}
+
+function Import-RepoEnv {
+    param(
+        [string]$EnvPath = (Join-Path $script:RepoRoot ".env"),
+        [string]$LocalEnvPath = (Join-Path $script:RepoRoot ".env.local")
+    )
+
+    if (-not (Test-Path $EnvPath)) {
+        $examplePath = Join-Path $script:RepoRoot ".env.example"
+        if (Test-Path $examplePath) {
+            Copy-Item $examplePath $EnvPath
+            Write-Host "[ENV] Created .env from .env.example. Review your PostgreSQL credentials in .env." -ForegroundColor Yellow
+        } elseif (-not (Test-Path $LocalEnvPath)) {
+            Write-Host "[ENV] No .env or .env.local file found. Using default environment values." -ForegroundColor Yellow
+            return
+        }
+    }
+
+    Import-EnvFile -FilePath $EnvPath
+    if (Test-Path $LocalEnvPath) {
+        Import-EnvFile -FilePath $LocalEnvPath
     }
 }
 
