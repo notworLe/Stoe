@@ -5,9 +5,10 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     environment:
-      DATABASE_URL: postgresql+psycopg://notworle:123123123@database:5432/stoe
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-notworle}:${POSTGRES_PASSWORD:-123123123}@database:5432/${POSTGRES_DB:-stoe}
       CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
-      ADMIN_EMAIL: admin@maisondelua.com.au
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@maisondelua.com.au}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
       JWT_SECRET: ${JWT_SECRET:-maison-de-lua-dev-secret-change-in-production}
       SMTP_HOST: ${SMTP_HOST:-}
