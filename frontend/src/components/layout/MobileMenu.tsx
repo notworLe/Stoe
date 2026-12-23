@@ -3,10 +3,11 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { ChevronRight, ShoppingBag } from "lucide-react";
 import { FaInstagram } from "react-icons/fa6";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/context/AuthContext";
 import { useCart } from "@/context/CartContext";
 import { useSiteSettings } from "@/context/SiteSettingsContext";
 
@@ -31,6 +32,8 @@ export default function MobileMenu({
   activeSection,
 }: MobileMenuProps) {
   const pathname = usePathname();
+  const router = useRouter();
+  const { user, isLoading: isAuthLoading, isAdmin, logout } = useAuth();
   const { totalItems, openCart } = useCart();
   const { settings } = useSiteSettings();
   const isMounted = useIsMounted();
@@ -70,6 +73,12 @@ export default function MobileMenu({
   const handleOpenCartFromMenu = () => {
     onClose();
     openCart();
+  };
+
+  const handleSignOutFromMenu = async () => {
+    onClose();
+    await logout();
+    router.refresh();
   };
 
   return createPortal(
@@ -154,6 +163,45 @@ export default function MobileMenu({
               </Link>
             );
           })}
+
+          {/* Mục tài khoản tùy chọn (ẩn hoàn toàn liên kết quản trị với người không phải Admin) */}
+          {!isAuthLoading && !user && (
+            <Link
+              href="/login"
+              onClick={onClose}
+              className={cn(
+                "flex items-center justify-between py-4 text-xs font-sans tracking-[0.18em] uppercase transition-opacity",
+                pathname.startsWith("/login")
+                  ? "text-brand-foreground font-semibold pl-2 border-l-2 border-brand-foreground"
+                  : "text-brand-foreground/80 hover:text-brand-foreground"
+              )}
+            >
+              <span>SIGN IN</span>
+              <ChevronRight size={15} className="text-brand-muted" />
+            </Link>
+          )}
+
+          {!isAuthLoading && user && isAdmin && (
+            <Link
+              href="/admin"
+              onClick={onClose}
+              className="flex items-center justify-between py-4 text-xs font-sans tracking-[0.18em] uppercase text-brand-foreground font-medium hover:opacity-70 transition-opacity"
+            >
+              <span>STUDIO CONSOLE</span>
+              <ChevronRight size={15} className="text-brand-muted" />
+            </Link>
+          )}
+
+          {!isAuthLoading && user && (
+            <button
+              type="button"
+              onClick={handleSignOutFromMenu}
+              className="flex items-center justify-between py-4 text-xs font-sans tracking-[0.18em] uppercase text-brand-muted hover:text-brand-foreground transition-opacity cursor-pointer text-left"
+            >
+              <span>SIGN OUT ({user.fullName || user.email})</span>
+              <ChevronRight size={15} className="text-brand-muted" />
+            </button>
+          )}
         </nav>
       </div>
 

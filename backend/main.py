@@ -6,14 +6,15 @@ import logging
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from app import database
-from app.config import get_settings
+from app.config import get_settings, validate_production_settings
 from app.routers import admin, auth, public
 from app.seed import seed_database
 
@@ -21,6 +22,12 @@ logger = logging.getLogger("maison_de_lua.startup")
 
 DB_STARTUP_MAX_ATTEMPTS = 3
 DB_STARTUP_RETRY_DELAY_SECONDS = 2.0
+
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024  # 1 MB for standard JSON endpoints
+MAX_UPLOAD_REQUEST_BYTES = 10 * 1024 * 1024  # 10 MB ceiling for multipart image uploads
+
+ALLOWED_CORS_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+ALLOWED_CORS_HEADERS = ["Authorization", "Content-Type", "X-CSRF-Token"]
 
 
 def _initialize_database(database_url: str) -> None:
@@ -58,6 +65,7 @@ def _initialize_database(database_url: str) -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings = get_settings()
+    validate_production_settings(settings)
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     _initialize_database(settings.database_url)
     yield
@@ -65,6 +73,7 @@ async def lifespan(_: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    validate_production_settings(settings)
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
 
     application = FastAPI(
@@ -72,15 +81,61 @@ def create_app() -> FastAPI:
         description="Editorial Vietnamese Ao Dai Rental Backend — Melbourne, Australia (AUD)",
         version="1.0.0",
         lifespan=lifespan,
+        docs_url=None if settings.is_production else "/docs",
+        redoc_url=None if settings.is_production else "/redoc",
+        openapi_url=None if settings.is_production else "/openapi.json",
     )
+
+    @application.middleware("http")
+    async def enforce_body_size_and_security_headers(request: Request, call_next):
+        content_length_raw = request.headers.get("content-length")
+        if content_length_raw:
+            try:
+                content_length = int(content_length_raw)
+            except ValueError:
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"detail": "Invalid Content-Length header."},
+                )
+            limit = (
+                MAX_UPLOAD_REQUEST_BYTES
+                if request.url.path == "/api/v1/admin/upload"
+                else MAX_JSON_BODY_BYTES
+            )
+            if content_length > limit:
+                return JSONResponse(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    content={"detail": "Request payload exceeds allowed size limit."},
+                )
+
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        if settings.is_production or request.headers.get("x-forwarded-proto") == "https":
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        return response
 
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=ALLOWED_CORS_METHODS,
+        allow_headers=ALLOWED_CORS_HEADERS,
     )
+
+    @application.exception_handler(Exception)
+    async def unhandled_exception_handler(_: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled application error: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": "Internal server error."},
+        )
 
     application.mount(
         "/uploads",
@@ -106,7 +161,7 @@ def create_app() -> FastAPI:
             with database.engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
         except SQLAlchemyError as exc:
-            logger.warning("Health check database ping failed: %s", exc)
+            logger.warning("Health check database ping failed: %s", type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Database connection failed.",

@@ -2,10 +2,11 @@
 
 import { useState, useSyncExternalStore } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { Menu, ShoppingBag } from "lucide-react";
 import { FaInstagram } from "react-icons/fa6";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/context/AuthContext";
 import { useCart } from "@/context/CartContext";
 import { useSiteSettings } from "@/context/SiteSettingsContext";
 import MobileMenu from "./MobileMenu";
@@ -37,8 +38,15 @@ function getServerSection(): string {
 export default function Header() {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const pathname = usePathname();
+  const router = useRouter();
+  const { user, isLoading: isAuthLoading, isAdmin, logout } = useAuth();
   const { totalItems, openCart } = useCart();
   const { settings } = useSiteSettings();
+
+  const handleSignOut = async () => {
+    await logout();
+    router.refresh();
+  };
 
   const scrollSection = useSyncExternalStore(
     subscribeScroll,
@@ -49,6 +57,7 @@ export default function Header() {
   const isHome = pathname === "/";
   const isProduct = pathname.startsWith("/product");
   const isProcess = pathname.startsWith("/size-guide");
+  const isLogin = pathname.startsWith("/login");
   const activeSection = isHome ? scrollSection : "";
 
   const leftMidLinks = [
@@ -162,8 +171,53 @@ export default function Header() {
           ))}
         </nav>
 
-        {/* Right: Shopping Bag */}
-        <div className="flex items-center gap-3">
+        {/* Right: Optional Sign In / Role Actions + Shopping Bag */}
+        <div className="flex items-center gap-4">
+          {!isAuthLoading && !user && (
+            <Link
+              href="/login"
+              className={cn(
+                CSS_BASE_LINK,
+                "hidden md:inline-block font-sans uppercase text-[11px] tracking-[0.16em]",
+                isLogin
+                  ? "text-brand-foreground font-medium opacity-100"
+                  : "text-brand-foreground/65 hover:text-brand-foreground hover:opacity-100"
+              )}
+            >
+              SIGN IN
+            </Link>
+          )}
+
+          {!isAuthLoading && user && (
+            <div className="hidden md:flex items-center gap-3.5">
+              {isAdmin ? (
+                <Link
+                  href="/admin"
+                  className={cn(
+                    CSS_BASE_LINK,
+                    "font-sans uppercase text-[11px] tracking-[0.16em] text-brand-foreground font-medium hover:opacity-75"
+                  )}
+                >
+                  STUDIO
+                </Link>
+              ) : (
+                <span className="text-[11px] font-sans uppercase tracking-[0.16em] text-brand-muted max-w-[110px] truncate">
+                  {user.fullName || "MEMBER"}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className={cn(
+                  CSS_BASE_LINK,
+                  "font-sans uppercase text-[11px] tracking-[0.16em] text-brand-muted hover:text-brand-foreground cursor-pointer"
+                )}
+              >
+                SIGN OUT
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={openCart}

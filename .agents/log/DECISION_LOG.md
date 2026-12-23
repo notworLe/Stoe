@@ -55,6 +55,12 @@ tags: [log, decision, governance]
 
 > Chờ người dùng duyệt. Agent ghi vào đây theo đúng mẫu.
 
+### D-027 | 2026-12-24 00:18 | by: agent | status: proposed
+- Context: Truy cập trực tiếp `/admin` hiện hiển thị form đăng nhập riêng của Admin (lộ cửa quản trị), trong khi dự án hướng tới mô hình Guest-first Checkout (90% không đăng nhập) kết hợp tài khoản tùy chọn (10% khách quen) và phân quyền chức năng theo role.
+- Decision: Áp dụng kiến trúc cổng đăng nhập thống nhất `/login` (Unified Login + RBAC) chia làm 2 chặng; Chặng 1 tập trung vào `/login` chung trung tính, gỡ form login trên `/admin` (trả 404 Not Found cho người chưa login hoặc `role != "admin"`), siết chặt kiểm tra `role == "admin"` ở Backend (`require_admin`), bổ sung `AuthContext`, nút `SIGN IN` tùy chọn trên Header/MobileMenu và `robots.ts` + `noindex` cho `/admin` (tài liệu L1 tại `docs/develope/001_unified-login-rbac-phase1/`).
+- Reason: Tránh lệ thuộc vào việc giấu URL (security through obscurity), giữ trải nghiệm Guest Checkout mượt mà, ngăn lộ giao diện quản trị và đặt nền móng chuẩn cho Chặng 2 (`/register`, `/account`).
+- Supersedes: none
+
 ### D-026 | 2026-11-22 | by: human-instructed | status: proposed
 - Context: Chuyển đổi nền tảng từ bản mock frontend tiếng Việt (LUA Studio, VND/AUD) sang ứng dụng fullstack tiếng Anh hoàn chỉnh cho thương hiệu **Maison de Lua** (`maisondelua`, logo `/images/image.png`), định giá duy nhất bằng AUD, áp dụng ràng buộc gói thuê theo hình thức giao nhận và giãn cách 1 ngày cùng loại áo, kèm cổng quản trị Admin đầy đủ (Backend FastAPI + PostgreSQL & Frontend Next.js).
 - Decision:

@@ -8,8 +8,10 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.database import get_db
-from app.models import Booking, Garment, SiteSettings, Transaction
+from app.models import AdminUser, Booking, Garment, SiteSettings, Transaction
+from app.rate_limit import rate_limit_dependency
 from app.schemas import (
     AvailabilityCheckRequest,
     AvailabilityCheckResponse,
@@ -22,6 +24,11 @@ from app.schemas import (
     SiteSettingsResponse,
     TransactionResponse,
 )
+from app.security import (
+    compute_invoice_access_token,
+    get_optional_admin,
+    verify_invoice_access_token,
+)
 from app.services.booking_rules import (
     collect_blocked_dates,
     validate_booking_request,
@@ -29,6 +36,22 @@ from app.services.booking_rules import (
 from app.services.email_service import dispatch_invoice_email
 
 router = APIRouter(prefix="/api/v1", tags=["Storefront"])
+
+_checkout_limiter = rate_limit_dependency(
+    scope="public_checkout",
+    limit_getter=lambda: get_settings().rate_limit_checkout_per_min,
+    window_seconds=60,
+)
+_invoice_limiter = rate_limit_dependency(
+    scope="public_invoice",
+    limit_getter=lambda: get_settings().rate_limit_invoice_per_min,
+    window_seconds=60,
+)
+_availability_limiter = rate_limit_dependency(
+    scope="public_availability",
+    limit_getter=lambda: 60,
+    window_seconds=60,
+)
 
 
 def _get_site_settings(db: Session) -> SiteSettings:
@@ -144,7 +167,11 @@ def get_garment_availability(garment_id: str, db: Session = Depends(get_db)) -> 
     )
 
 
-@router.post("/bookings/check-availability", response_model=AvailabilityCheckResponse)
+@router.post(
+    "/bookings/check-availability",
+    response_model=AvailabilityCheckResponse,
+    dependencies=[Depends(_availability_limiter)],
+)
 def check_booking_availability(
     payload: AvailabilityCheckRequest,
     db: Session = Depends(get_db),
@@ -191,11 +218,17 @@ def check_booking_availability(
     )
 
 
-@router.post("/checkout", response_model=GuestCheckoutResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/checkout",
+    response_model=GuestCheckoutResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(_checkout_limiter)],
+)
 def guest_checkout(
     payload: GuestCheckoutRequest,
     db: Session = Depends(get_db),
 ) -> GuestCheckoutResponse:
+    settings = get_settings()
     site_settings = _get_site_settings(db)
 
     # Require shipping address if any item uses Transport Post
@@ -213,12 +246,14 @@ def guest_checkout(
         )
 
     now_stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
-    random_code = secrets.token_hex(4).upper()
+    random_code = secrets.token_hex(8).upper()
     invoice_number = f"INV-MDL-{now_stamp}-{random_code}"
     transaction_ref = f"TX-MDL-{now_stamp}-{random_code}"
 
-    tx_status = "paid" if payload.payment_method == "card" else "pending"
-    booking_status = "confirmed" if tx_status == "paid" else "pending"
+    # Never trust client-claimed card payment status without a verified payment gateway webhook.
+    # Transactions always start as pending until settled via verified gateway webhook or Admin reconciliation.
+    tx_status = "pending"
+    booking_status = "pending"
 
     created_bookings: list[Booking] = []
     # Keep track of bookings created inside this request to prevent same-cart gap conflicts
@@ -228,12 +263,21 @@ def guest_checkout(
     delivery_total_aud = 0.0
     after_hours_total_aud = 0.0
 
+    # Lock target garment rows in deterministic sorted order on PostgreSQL to prevent
+    # concurrent double-booking / 1-day gap race conditions.
+    dialect_name = db.bind.dialect.name if db.bind is not None else ""
+    requested_keys = sorted({item.garment_id for item in payload.items})
+    garment_lookup: dict[str, Garment] = {}
+    for key in requested_keys:
+        g_query = db.query(Garment).filter((Garment.id == key) | (Garment.slug == key))
+        if dialect_name == "postgresql":
+            g_query = g_query.with_for_update()
+        found = g_query.first()
+        if found is not None:
+            garment_lookup[key] = found
+
     for idx, item in enumerate(payload.items, start=1):
-        garment = (
-            db.query(Garment)
-            .filter((Garment.id == item.garment_id) | (Garment.slug == item.garment_id))
-            .first()
-        )
+        garment = garment_lookup.get(item.garment_id)
         if garment is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -335,24 +379,49 @@ def guest_checkout(
     for b in created_bookings:
         db.refresh(b)
 
+    invoice_access_token = compute_invoice_access_token(
+        invoice_number=transaction.invoice_number,
+        customer_email=transaction.customer_email,
+        settings=settings,
+    )
+
     return GuestCheckoutResponse(
         transaction=TransactionResponse.model_validate(transaction),
         bookings=[BookingResponse.model_validate(b) for b in created_bookings],
+        invoice_access_token=invoice_access_token,
         message=(
-            f"Booking confirmed! Invoice {invoice_number} has been issued and dispatched to "
-            f"{transaction.customer_email}."
+            f"Booking reserved! Invoice {invoice_number} (pending payment verification) has been "
+            f"issued and dispatched to {transaction.customer_email}."
         ),
     )
 
 
-@router.get("/invoices/{invoice_number}", response_model=GuestCheckoutResponse)
-def get_public_invoice(invoice_number: str, db: Session = Depends(get_db)) -> GuestCheckoutResponse:
+@router.get(
+    "/invoices/{invoice_number}",
+    response_model=GuestCheckoutResponse,
+    dependencies=[Depends(_invoice_limiter)],
+)
+def get_public_invoice(
+    invoice_number: str,
+    token: str | None = Query(default=None, min_length=16, max_length=128),
+    admin: AdminUser | None = Depends(get_optional_admin),
+    db: Session = Depends(get_db),
+) -> GuestCheckoutResponse:
     transaction = (
         db.query(Transaction)
         .filter(Transaction.invoice_number == invoice_number)
         .first()
     )
     if transaction is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found.")
+
+    # Prevent public PII exposure and invoice enumeration: require either an authenticated
+    # Admin session or the unforgeable 192-bit HMAC access token issued at checkout.
+    if admin is None and not verify_invoice_access_token(
+        invoice_number=transaction.invoice_number,
+        customer_email=transaction.customer_email,
+        provided_token=token,
+    ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found.")
 
     bookings = (
