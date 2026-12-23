@@ -52,12 +52,8 @@ export default function CheckoutPage() {
   const [postcode, setPostcode] = useState("");
   const [notes, setNotes] = useState("");
 
-  // Payment details
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("card");
-  const [cardHolder, setCardHolder] = useState("");
-  const [cardNumber, setCardNumber] = useState("");
-  const [cardExpiry, setCardExpiry] = useState("");
-  const [cardCvc, setCardCvc] = useState("");
+  // Payment details (never collect raw card PAN/CVC in plain HTML inputs without a PCI gateway)
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("bank_transfer");
 
   // Submission & Receipt state
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -91,16 +87,6 @@ export default function CheckoutPage() {
       formattedAddress = `${street.trim()}, ${suburb.trim()} ${auState} ${postcode.trim()}`;
     }
 
-    let cardLast4: string | undefined;
-    if (effectivePaymentMethod === "card") {
-      const digits = cardNumber.replace(/\D/g, "");
-      if (digits.length < 12 || !cardHolder.trim() || !cardExpiry.trim() || cardCvc.trim().length < 3) {
-        setErrorMsg("Please enter valid cardholder name, card number, expiry, and CVC.");
-        return;
-      }
-      cardLast4 = digits.slice(-4);
-    }
-
     setIsSubmitting(true);
     try {
       const result = await submitGuestCheckout({
@@ -110,7 +96,6 @@ export default function CheckoutPage() {
         shippingAddress: formattedAddress,
         notes: notes.trim() || undefined,
         paymentMethod: effectivePaymentMethod,
-        cardLast4,
         items: items.map((item) => ({
           garmentId: item.product.id,
           sizeLabel: item.size,
@@ -548,9 +533,9 @@ export default function CheckoutPage() {
                   )}
                 >
                   <span className="inline-flex items-center gap-1.5 text-xs uppercase tracking-wider font-medium">
-                    <CreditCard size={14} /> Card
+                    <CreditCard size={14} /> Card Link
                   </span>
-                  <span className="text-[10px] opacity-80">Instant confirmation</span>
+                  <span className="text-[10px] opacity-80">Verified studio link</span>
                 </button>
 
                 <button
@@ -594,58 +579,16 @@ export default function CheckoutPage() {
               </div>
 
               {effectivePaymentMethod === "card" && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-                  <div className="sm:col-span-2 flex flex-col gap-1.5">
-                    <label className="text-xs font-sans uppercase tracking-widest text-brand-muted">
-                      Cardholder Name *
-                    </label>
-                    <input
-                      type="text"
-                      value={cardHolder}
-                      onChange={(e) => setCardHolder(e.target.value)}
-                      placeholder="CHLOE NGUYEN"
-                      className="w-full bg-brand-background px-4 py-3 text-sm font-sans border border-brand-input-border focus:outline-none focus:border-brand-foreground"
-                    />
-                  </div>
-                  <div className="sm:col-span-2 flex flex-col gap-1.5">
-                    <label className="text-xs font-sans uppercase tracking-widest text-brand-muted">
-                      Card Number *
-                    </label>
-                    <input
-                      type="text"
-                      value={cardNumber}
-                      onChange={(e) => setCardNumber(e.target.value)}
-                      placeholder="4242 4242 4242 4242"
-                      maxLength={19}
-                      className="w-full bg-brand-background px-4 py-3 text-sm font-mono border border-brand-input-border focus:outline-none focus:border-brand-foreground"
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label className="text-xs font-sans uppercase tracking-widest text-brand-muted">
-                      Expiry (MM/YY) *
-                    </label>
-                    <input
-                      type="text"
-                      value={cardExpiry}
-                      onChange={(e) => setCardExpiry(e.target.value)}
-                      placeholder="09/28"
-                      maxLength={5}
-                      className="w-full bg-brand-background px-4 py-3 text-sm font-mono border border-brand-input-border focus:outline-none focus:border-brand-foreground"
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label className="text-xs font-sans uppercase tracking-widest text-brand-muted">
-                      CVC *
-                    </label>
-                    <input
-                      type="text"
-                      value={cardCvc}
-                      onChange={(e) => setCardCvc(e.target.value)}
-                      placeholder="123"
-                      maxLength={4}
-                      className="w-full bg-brand-background px-4 py-3 text-sm font-mono border border-brand-input-border focus:outline-none focus:border-brand-foreground"
-                    />
-                  </div>
+                <div className="p-4 bg-brand-background border border-brand-border text-xs font-sans space-y-1.5 text-brand-muted leading-relaxed">
+                  <p className="font-medium uppercase tracking-wider text-brand-foreground">
+                    Card Payment via Verified Studio Link / Terminal (AUD)
+                  </p>
+                  <p>
+                    For your security, {settings.siteName} never stores or collects raw card numbers
+                    directly on this form. Your booking dates will be reserved as{" "}
+                    <strong className="text-brand-foreground">pending</strong> and our Melbourne
+                    studio will send a secure AUD card payment link (or settle via EFTPOS terminal).
+                  </p>
                 </div>
               )}
 
